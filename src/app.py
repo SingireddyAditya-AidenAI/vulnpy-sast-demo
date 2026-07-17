@@ -1,6 +1,8 @@
 import sqlite3
 import subprocess
-from flask import Flask, request
+import re
+import os
+from flask import Flask, request, abort
 
 app = Flask(__name__)
 
@@ -10,26 +12,46 @@ def get_user():
     uid = request.args.get("id")
     conn = sqlite3.connect("app.db")
     cur = conn.cursor()
-    # SQL injection: user input concatenated straight into the query.
-    cur.execute("SELECT name, email FROM users WHERE id = '%s'" % uid)
-    return str(cur.fetchall())
+    # Use a parameterized query to avoid SQL injection.
+    cur.execute("SELECT name, email FROM users WHERE id = ?", (uid,))
+    rows = cur.fetchall()
+    conn.close()
+    return str(rows)
 
 
 @app.route("/ping")
 def ping():
     host = request.args.get("host")
-    # Command injection: user input in a shell command with shell=True.
-    return subprocess.check_output("ping -c 1 " + host, shell=True)
+    if not host:
+        abort(400, "missing host parameter")
+    # Validate host to contain only safe characters (letters, digits, dot, hyphen)
+    if not re.match(r"^[A-Za-z0-9.-]+$", host):
+        abort(400, "invalid host")
+    # Avoid invoking a shell; pass arguments as a list.
+    try:
+        out = subprocess.check_output(["ping", "-c", "1", host], stderr=subprocess.STDOUT)
+        return out.decode(errors="replace")
+    except subprocess.CalledProcessError as e:
+        return e.output.decode(errors="replace"), 500
 
 
 @app.route("/read")
 def read_file():
     name = request.args.get("name")
-    # Path traversal: user-controlled filename joined onto a base dir.
-    with open("/var/data/" + name) as fh:
-        return fh.read()
+    if not name:
+        abort(400, "missing name parameter")
+    base_dir = os.path.realpath("/var/data")
+    requested_path = os.path.realpath(os.path.join(base_dir, name))
+    # Ensure the requested file is inside the base directory to prevent path traversal.
+    if not requested_path.startswith(base_dir + os.sep):
+        abort(403, "access denied")
+    try:
+        with open(requested_path, "r", encoding="utf-8") as fh:
+            return fh.read()
+    except FileNotFoundError:
+        abort(404, "file not found")
 
 
 if __name__ == "__main__":
-    # Debug server bound to all interfaces.
-    app.run(debug=True, host="0.0.0.0")
+    # Bind to loopback and disable debug by default for safety.
+    app.run(debug=False, host=os.environ.get("APP_HOST", "127.0.0.1"))
